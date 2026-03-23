@@ -1,0 +1,189 @@
+# .github/workflows/main.yml
+name: My Awesome Project - Node.js CI/CD with SonarQube
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*' # Optionally trigger on new tag pushes for release builds, e.g., 'v1.2.3'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: # Allows manual triggering of the workflow from the GitHub UI
+
+# Define common environment variables for the workflow
+env:
+  NODE_VERSION: '18.x' # Specify the desired Node.js version
+  # Docker Registry details - using GitHub Container Registry (GHCR) as the default artifact repository
+  DOCKER_REGISTRY: ghcr.io
+  # IMAGE_NAME uses the GitHub repository name (e.g., 'Rahuldevops-Poland/hello-world')
+  # This will result in an image like ghcr.io/Rahuldevops-Poland/hello-world
+  IMAGE_NAME: ${{ github.repository }} 
+  
+  # SonarQube project key derived from the repository for consistent identification
+  SONAR_PROJECT_KEY: ${{ github.repository_owner }}_${{ github.event.repository.name }}
+
+jobs:
+  ci_build_test_scan:
+    name: Build, Test, and SonarQube Scan
+    runs-on: ubuntu-latest # Runner environment
+
+    # Permissions required for the CI job
+    permissions:
+      contents: read # Required to checkout the repository code
+      security-events: write # Required for SonarQube to upload results to GitHub Code Scanning alerts
+      id-token: write # Required for potential OIDC authentication with cloud providers (best practice for future expansions)
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3 # Using a specific version for stability and security
+        with:
+          # fetch-depth: 0 is crucial for SonarQube analysis to get the full Git history,
+          # which is used for accurate blame, SCM data, and incremental analysis.
+          fetch-depth: 0
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v3 # Using a specific version for stability and security
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm' # Caches npm dependencies to speed up subsequent builds
+
+      - name: Install Dependencies
+        # This project has a React frontend with a Node.js backend.
+        # This step assumes a monorepo setup where a single `npm install` at the root
+        # either installs all dependencies or is configured to run `npm install` in subdirectories
+        # (e.g., using workspaces or a custom script).
+        # 'npm ci' is used for clean installs in CI environments to ensure reproducible builds.
+        run: npm ci
+
+      - name: Build Application
+        # This step builds both the React frontend and Node.js backend.
+        # It assumes a 'build' script is defined in your root package.json that orchestrates
+        # the build process for both parts (e.g., 'npm run build:frontend && npm run build:backend'
+        # or a single script that handles both, like 'react-scripts build' for frontend
+        # and 'tsc' for TypeScript backend, if configured appropriately).
+        run: npm run build
+        env:
+          CI: true # Often used by frontend build tools (e.g., Create React App) to treat warnings as errors
+
+      - name: Run Unit and Integration Tests
+        # This step executes tests for both frontend and backend.
+        # It assumes a 'test' script is defined in your root package.json.
+        # Configure your test runners (e.g., Jest, Mocha, Vitest) to generate JUnit XML reports
+        # and LCOV coverage reports for better integration and SonarQube analysis.
+        run: npm test -- --coverage --forceExit --json --outputFile=test-report.json # Example for Jest with coverage and JSON report
+        # If your test command is different, adjust the `run` command accordingly.
+
+      - name: Upload Test Results Artifact
+        uses: actions/upload-artifact@v3
+        if: always() # Upload even if tests fail
+        with:
+          name: test-results
+          path: |
+            test-report.json # Adjust path to your test runner's JSON output
+            **/test-results/**/*.xml # If JUnit XML reports are generated in subdirectories
+
+      - name: SonarQube Analysis (SAST)
+        # This step performs Static Application Security Testing (SAST) using SonarQube.
+        # It requires a SonarQube server (self-hosted) or SonarCloud (SaaS) to be running and accessible.
+        #
+        # Configure the following GitHub Secrets in your repository settings:
+        # - SONAR_TOKEN: A SonarQube user token or project token with 'Execute Analysis' permission.
+        #                For SonarCloud, create a token at https://sonarcloud.io/account/security/.
+        #                For self-hosted SonarQube, create one under your user profile > Security.
+        # - SONAR_HOST_URL: The full URL of your SonarQube server (e.g., https://sonar.mycompany.com).
+        #                   This secret is crucial if you are using a self-hosted SonarQube instance.
+        #                   For SonarCloud, you might not explicitly need to set this if the action defaults correctly.
+        uses: SonarSource/sonarcloud-github-action@v2.2.0 # Use the official SonarCloud action, compatible with SonarQube
+
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }} # Your SonarQube/SonarCloud token
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }} # Uncomment and set this secret if using self-hosted SonarQube
+
+        with:
+          args: >
+            -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }} # Unique key for your project in SonarQube
+            # -Dsonar.organization=your-sonarcloud-org # Uncomment and set if using SonarCloud and specify your organization key
+            -Dsonar.sources=. # Specifies the directories containing source code to be analyzed
+            -Dsonar.tests=. # Specifies the directories containing test files
+            # Exclusions are vital to avoid analyzing generated code, dependencies, or unrelated files.
+            -Dsonar.exclusions=node_modules/**,build/**,dist/**,coverage/**,**/*.min.js
+            -Dsonar.test.inclusions=**/*.spec.js,**/*.test.js # Explicitly include test files for coverage and duplication analysis
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info # Path to your LCOV coverage report (e.g., generated by Jest)
+            -Dsonar.testExecutionReportPaths=test-report.json # Path to your test execution report (e.g., Jest JSON output)
+            # -Dsonar.qualitygate.wait=true # Uncomment to make the workflow wait for Quality Gate status before proceeding.
+            # Add any other SonarQube analysis parameters here as needed.
+
+  docker_build_push:
+    name: Build & Push Docker Image
+    needs: ci_build_test_scan # This job depends on the successful completion of the CI job
+    # Only run this job when changes are pushed to the main branch or a version tag (e.g., 'v1.2.3')
+    # This handles both continuous deployment on main and release image tagging.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+
+    # Permissions required for the Docker build and push job
+    permissions:
+      contents: read # Required to checkout the repository code for the Dockerfile
+      packages: write # Required to push Docker images to GitHub Container Registry (GHCR)
+      id-token: write # For potential OIDC authentication with cloud providers
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Log in to Docker Registry
+        # This step authenticates with the specified Docker registry (GHCR in this case).
+        # For GitHub Container Registry (ghcr.io), use the GitHub actor and GITHUB_TOKEN.
+        # The GITHUB_TOKEN automatically has 'packages: write' permission if configured in job permissions.
+        uses: docker/login-action@v2 # Using a specific version for stability and security
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ github.actor }} # The GitHub user or app that triggered the workflow
+          password: ${{ secrets.GITHUB_TOKEN }} # The default GitHub Actions token with appropriate scopes
+          # For Docker Hub or other public registries, you would configure secrets like:
+          # username: ${{ secrets.DOCKER_USERNAME }}
+          # password: ${{ secrets.DOCKER_PASSWORD }}
+          # Remember to create these secrets in your repository settings if not using GHCR.
+
+      - name: Extract Metadata for Docker
+        # This action extracts valuable metadata from the Git context (commit SHA, branch, tags)
+        # to generate dynamic Docker image tags.
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=schedule
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,format=long
+
+      - name: Build and Push Docker Image
+        # This step builds the Docker image and pushes it to the configured registry.
+        # It uses the tags generated by the `docker/metadata-action` for versioning and traceability.
+        #
+        # IMPORTANT: Your Dockerfile should be configured to build and package both the React frontend
+        # and the Node.js backend. A common approach is:
+        # 1. Multi-stage build: First stage builds the React app, second stage builds the Node.js app.
+        # 2. Final stage copies the built React assets into the Node.js backend's public/static serving directory.
+        # 3. Final stage starts the Node.js backend.
+        # Ensure the Dockerfile is in the root of your repository or specify its path with `file: ./path/to/Dockerfile`.
+        uses: docker/build-push-action@v4 # Using a specific version for stability and security
+        with:
+          context: . # The build context is the root of the repository where the Dockerfile resides
+          push: true # Enable pushing the image to the registry
+          tags: ${{ steps.meta.outputs.tags }} # Use dynamically generated tags
+          labels: ${{ steps.meta.outputs.labels }} # Add Docker image labels (e.g., org.opencontainers.image.revision)
+          # Leverage GitHub Actions cache for Docker layers to speed up subsequent builds.
+          cache-from: type=gha # Cache Docker layers using GitHub Actions cache
+          cache-to: type=gha,mode=max # Store the build cache for future runs, keeping it up-to-date
+
+      - name: Echo Docker Image Tags
+        run: |
+          echo "Docker Image successfully built and pushed with the following tags:"
+          echo "${{ steps.meta.outputs.tags }}"

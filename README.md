@@ -1,3 +1,7 @@
-## DevOps Project for Beginners   
+# My Awesome Project
 
-[![Image](https://github.com/yankils/Simple-DevOps-Project/blob/master/Devops_course.PNG "DevOps Project - CI/CD with Jenkins Ansible Docker Kubernetes ")](https://www.udemy.com/course/valaxy-devops/?referralCode=8147A5CF4C8C7D9E253F)
+## Description
+A React frontend with a Node.js backend. (Release: v1.2.3)
+
+## CI/CD Pipeline
+This branch contains the generated CI/CD pipeline configuration for GitHub Actions using Node.js / npm.
