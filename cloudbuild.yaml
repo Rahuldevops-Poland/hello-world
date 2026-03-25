@@ -1,0 +1,181 @@
+# cloudbuild.yaml
+#
+# This Google Cloud Build configuration defines a CI/CD pipeline for a Python application.
+# It includes steps for dependency installation, testing, static analysis (SonarQube),
+# containerization, vulnerability scanning (Trivy), and deployment to Google Cloud Run.
+#
+# Before running this pipeline:
+# 1. Ensure your Google Cloud Project has the Cloud Build API, Cloud Run API, and Secret Manager API enabled.
+# 2. Grant the Cloud Build service account ([PROJECT_NUMBER]@cloudbuild.gserviceaccount.com)
+#    the following IAM roles:
+#    - Cloud Build Service Account (default)
+#    - Cloud Run Admin (for deploying to Cloud Run)
+#    - Secret Manager Secret Accessor (for accessing SONAR_TOKEN)
+#    - Storage Object Admin (for pushing images to Google Container Registry/Artifact Registry)
+#    - Service Account User (to allow Cloud Build to act as itself)
+# 3. Store your SonarQube token in Google Secret Manager (e.g., as a secret named 'SONAR_TOKEN').
+# 4. Create a `Dockerfile` and `requirements.txt` in your project root.
+#
+# Example `Dockerfile`:
+# FROM python:3.9-slim-buster
+# WORKDIR /app
+# COPY requirements.txt .
+# RUN pip install -r requirements.txt
+# COPY . .
+# CMD ["python", "main.py"] # Adjust to your application's entry point
+#
+# Example `requirements.txt`:
+# Flask
+# gunicorn
+#
+# Example `main.py`:
+# from flask import Flask
+# app = Flask(__name__)
+# @app.route('/')
+# def hello_world():
+#     return 'Hello, Python-hello!'
+# if __name__ == '__main__':
+#     app.run(debug=True, host='0.0.0.0', port=8080) # Cloud Run expects port 8080
+#
+
+steps:
+# 1. Install Dependencies
+# Uses the official Python Cloud Build builder to install project dependencies
+# specified in `requirements.txt`.
+- name: 'gcr.io/cloud-builders/python'
+  id: 'Install Dependencies'
+  entrypoint: 'bash'
+  args:
+    - '-c'
+    - |
+      pip install --upgrade pip
+      pip install -r requirements.txt
+  dir: '.' # Execute commands from the project root directory
+
+# 2. Run Unit Tests (Placeholder)
+# Placeholder for executing unit and/or integration tests.
+# You would typically install your test runner (e.g., pytest) and execute tests here.
+- name: 'gcr.io/cloud-builders/python'
+  id: 'Run Unit Tests'
+  entrypoint: 'bash'
+  args:
+    - '-c'
+    - |
+      echo "Running unit tests (placeholder)."
+      # Example: pip install pytest && pytest
+      # If tests fail, uncomment 'exit 1' to stop the build.
+      # exit 1
+  dir: '.'
+
+# 3. SAST - SonarQube Analysis
+# This step performs Static Application Security Testing (SAST) using SonarQube.
+# It uses the OpenJDK builder to download and run the SonarScanner CLI.
+# The `_SONAR_TOKEN` is securely retrieved from Google Secret Manager.
+- name: 'gcr.io/cloud-builders/openjdk'
+  id: 'SonarQube Analysis'
+  entrypoint: 'bash'
+  args:
+    - '-c'
+    - |
+      # Download and unzip SonarScanner CLI
+      SONAR_SCANNER_URL="https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip"
+      echo "Downloading SonarScanner from ${SONAR_SCANNER_URL}..."
+      wget -q ${SONAR_SCANNER_URL} -O sonar-scanner.zip
+      unzip -q sonar-scanner.zip
+      SONAR_SCANNER_HOME=$(find . -maxdepth 1 -type d -name "sonar-scanner-*-linux" | head -n 1)
+
+      if [ -z "$SONAR_SCANNER_HOME" ]; then
+        echo "Error: SonarScanner directory not found!"
+        exit 1
+      fi
+
+      echo "SonarScanner home: $SONAR_SCANNER_HOME"
+      echo "Running SonarQube scan..."
+      ${SONAR_SCANNER_HOME}/bin/sonar-scanner \
+        -Dsonar.projectKey=${_APP_NAME} \
+        -Dsonar.sources=. \
+        -Dsonar.host.url=${_SONAR_HOST_URL} \
+        -Dsonar.login=${_SONAR_TOKEN} \
+        -Dsonar.inclusions='**/*.py' \
+        -Dsonar.sourceEncoding=UTF-8 \
+        -Dsonar.qualitygate.wait=true # Wait for SonarQube Quality Gate status
+  secretEnv: ['_SONAR_TOKEN'] # Variable to inject secret into
+  availableSecrets:
+    secretManager:
+    - versionName: projects/${PROJECT_ID}/secrets/SONAR_TOKEN/versions/latest # REQUIRED: Ensure 'SONAR_TOKEN' is the correct secret name
+      env: '_SONAR_TOKEN' # Name of the environment variable in this step
+  env:
+    - '_APP_NAME=${_APP_NAME}' # Passed from global substitutions
+    - '_SONAR_HOST_URL=${_SONAR_HOST_URL}' # Passed from global substitutions
+  dir: '.'
+
+# 4. Build Docker Image
+# Builds the Docker image for the Python application.
+# The image will be tagged with the project ID, app name, and a unique tag (v1.2.3-SHORT_SHA).
+# This image is automatically pushed to Google Container Registry (GCR) or Artifact Registry
+# because of the `images` section at the end of this file.
+- name: 'gcr.io/cloud-builders/docker'
+  id: 'Build Docker Image'
+  args:
+    - 'build'
+    - '-t'
+    - '${_GCR_HOSTNAME}/${PROJECT_ID}/${_APP_NAME}:${_TAG}'
+    - '.'
+  dir: '.' # Dockerfile is expected in the root directory
+
+# 5. Container Scanning - Trivy
+# Scans the newly built Docker image for vulnerabilities using Trivy.
+# The build will fail if critical or high severity vulnerabilities are found that are not fixed.
+- name: 'gcr.io/cloud-builders/docker' # Using the docker builder to run the Trivy image
+  id: 'Trivy Scan'
+  entrypoint: 'bash'
+  args:
+    - '-c'
+    - |
+      echo "Running Trivy scan on image: ${_GCR_HOSTNAME}/${PROJECT_ID}/${_APP_NAME}:${_TAG}"
+      docker run --rm aquasec/trivy image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed \
+        '${_GCR_HOSTNAME}/${PROJECT_ID}/${_APP_NAME}:${_TAG}'
+      echo "Trivy scan completed. Build will fail if CRITICAL/HIGH unfixed vulnerabilities are detected."
+  dir: '.'
+
+# 6. Deploy to Google Cloud Run
+# Deploys the containerized application to Google Cloud Run.
+# The Cloud Build service account must have the 'Cloud Run Admin' role.
+- name: 'gcr.io/cloud-builders/gcloud'
+  id: 'Deploy to Cloud Run'
+  args:
+    - 'run'
+    - 'deploy'
+    - '${_APP_NAME}' # Cloud Run service name will be "python-hello"
+    - '--image'
+    - '${_GCR_HOSTNAME}/${PROJECT_ID}/${_APP_NAME}:${_TAG}'
+    - '--region'
+    - '${_GCP_REGION}' # REQUIRED: Your target GCP region (e.g., us-central1)
+    - '--platform'
+    - 'managed'
+    - '--allow-unauthenticated' # Adjust for private service (remove this flag)
+    - '--memory'
+    - '512Mi' # Adjust resource limits as needed
+    - '--cpu'
+    - '1'
+    - '--set-env-vars'
+    - 'ENVIRONMENT=production' # Example environment variable for your application
+    - '--quiet' # Do not prompt for confirmation
+  dir: '.'
+
+# Specifies which Docker images to push to Google Container Registry (GCR)
+# after the build steps are successfully completed.
+images:
+  - '${_GCR_HOSTNAME}/${PROJECT_ID}/${_APP_NAME}:${_TAG}'
+
+# Substitutions allow you to define variables that can be overridden at trigger time.
+# Use these for configuration that might change between environments or runs.
+substitutions:
+  _APP_NAME: 'python-hello' # REQUIRED: Name of your Python application and Cloud Run service
+  _GCR_HOSTNAME: 'gcr.io'   # Google Container Registry hostname. Can be 'us.gcr.io', 'asia.gcr.io', etc.
+  _TAG: 'v1.2.3-${SHORT_SHA}' # Unique tag for Docker image (version from project description + Git short SHA)
+  _GCP_REGION: 'us-central1' # REQUIRED: Google Cloud region for Cloud Run deployment (e.g., us-central1)
+  _SONAR_HOST_URL: 'https://sonarqube.yourcompany.com' # REQUIRED: Your SonarQube instance URL
+
+# Timeout for the entire build. Adjust based on your project's complexity and build times.
+timeout: 1200s # 20 minutes
