@@ -1,0 +1,178 @@
+# cloudbuild.yaml
+#
+# This Google Cloud Build configuration sets up a CI/CD pipeline for a Python application,
+# deploying it to Google Cloud Run. It encompasses environment setup, dependency installation,
+# linting, unit testing, SonarQube Static Application Security Testing (SAST),
+# Docker image building and pushing, and final deployment to Cloud Run.
+
+# Global options for Cloud Build.
+# 'CLOUD_LOGGING_ONLY' ensures logs are sent directly to Cloud Logging,
+# which can be beneficial for cost and compatibility with custom service accounts.
+options:
+  logging: CLOUD_LOGGING_ONLY
+  # Sets a timeout for the entire build process. Adjust as necessary for your pipeline's duration.
+  timeout: 1200s # 20 minutes
+
+# Custom substitutions allow for defining reusable values that can be easily updated.
+# These can also be overridden at build time using the `--substitutions` flag with `gcloud builds submit`.
+substitutions:
+  _SERVICE_NAME: "python-hellow" # The name of your application service, used for image and Cloud Run service naming.
+  _REGION: "us-central1" # The Google Cloud region where the Cloud Run service will be deployed.
+  _SONARQUBE_HOST: "http://34.173.40.105:9000" # !!! IMPORTANT: Replace with the actual URL of your SonarQube server.
+
+# Steps define the sequence of actions that Cloud Build will execute.
+steps:
+  # Step 1: Environment Setup & Dependency Installation
+  # Uses a lightweight Python 3.11 image to set up the environment.
+  # Installs necessary project dependencies from 'requirements.txt' and development tools.
+  - id: "Setup Python Environment & Install Dependencies"
+    name: "python:3.11-slim"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        echo "Updating pip and installing project dependencies..."
+        pip install --upgrade pip
+        # Install application-specific dependencies from requirements.txt
+        pip install -r requirements.txt
+        # Install development tools for linting and testing
+        pip install flake8 pytest
+    # Ensure 'requirements.txt' is present in your repository's root or specify its correct path.
+
+  # Step 2: Linting with Flake8
+  # Performs static analysis of Python code to ensure code quality and adherence to style guidelines.
+  # The build will fail if Flake8 finds any errors or warnings based on its configuration.
+  - id: "Run Linting (Flake8)"
+    name: "python:3.11-slim"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        echo "Running Flake8 linting..."
+        flake8 . --max-line-length=120 # You can customize Flake8 options here, e.g., --max-line-length
+
+  # Step 3: Unit Testing with Pytest
+  # Executes all unit tests defined in your project. This step is crucial for verifying code correctness.
+  # The pipeline will halt if any tests fail.
+  - id: "Run Unit Tests (Pytest)"
+    name: "python:3.11-slim"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        echo "Running Pytest unit tests..."
+        # If your tests are in a specific directory (e.g., 'app/tests'), adjust the command:
+        # pytest app/tests/
+        pytest
+    # Consider integrating test coverage reporting tools like 'coverage.py' here.
+
+  # Step 4: SAST Scan with SonarQube
+  # Performs a Static Application Security Testing (SAST) scan using SonarQube.
+  # This leverages the official 'sonarsource/sonar-scanner-cli' Docker image.
+  # It requires a running SonarQube server and an authentication token.
+  - id: "SonarQube SAST Scan"
+    name: "gcr.io/cloud-builders/docker"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        echo "Starting SonarQube SAST scan against '${_SONARQUBE_HOST}'..."
+        # Mounts the current workspace into the scanner's '/usr/src' directory.
+        # Environment variables for SonarQube host and login are passed.
+        docker run --rm \
+        -e SONAR_HOST_URL=${_SONARQUBE_HOST} \
+        -e SONAR_LOGIN=$$SONAR_TOKEN \
+        -v "$(pwd):/usr/src" \
+        sonarsource/sonar-scanner-cli \
+        -Dsonar.projectKey=${_SERVICE_NAME} \
+        -Dsonar.projectName="My Awesome Project (${_SERVICE_NAME})" \
+        -Dsonar.projectVersion=$COMMIT_SHA \
+        -Dsonar.sources=. \
+        -Dsonar.python.version=$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")') \
+        # -Dsonar.coverage.jacoco.xmlReportPaths=coverage.xml # Uncomment and configure if using coverage.py with XML reports
+    # The 'SONAR_TOKEN' environment variable is sourced from Google Secret Manager.
+    secretEnv: ["SONAR_TOKEN"]
+    # The Cloud Build service account needs 'Secret Manager Secret Accessor' role for 'SONAR_TOKEN'.
+
+  # Step 5: Build Docker Image
+  # Builds the container image for the Python application using the Dockerfile in the current directory.
+  # The image is tagged with both the commit SHA (for unique identification) and 'latest' (for easy reference).
+  - id: "Build Docker Image"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-t"
+      - "gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$COMMIT_SHA" # Tag with unique commit SHA
+      - "-t"
+      - "gcr.io/$PROJECT_ID/${_SERVICE_NAME}:latest" # Tag as latest for general use
+      - "." # Build context is the current working directory
+
+  # Step 6: Push Docker Image to Google Container Registry (GCR)
+  # Explicitly pushes the uniquely tagged Docker image to Google Container Registry.
+  # This makes the specific version of the application available for deployment.
+  - id: "Push Docker Image (SHA Tag)"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "push"
+      - "gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$COMMIT_SHA"
+
+  # Step 7: Push Docker Image 'latest' Tag to GCR
+  # Explicitly pushes the 'latest' tagged Docker image to Google Container Registry.
+  - id: "Push Docker Image (Latest Tag)"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "push"
+      - "gcr.io/$PROJECT_ID/${_SERVICE_NAME}:latest"
+
+  # Step 8: Deploy to Google Cloud Run
+  # Deploys the container image to Google Cloud Run.
+  # Uses the image tagged with the specific commit SHA to ensure traceable deployments.
+  - id: "Deploy to Cloud Run"
+    name: "gcr.io/cloud-builders/gcloud"
+    args:
+      - "run"
+      - "deploy"
+      - "${_SERVICE_NAME}" # The name of the Cloud Run service.
+      - "--image"
+      - "gcr.io/$PROJECT_ID/${_SERVICE_NAME}:$COMMIT_SHA" # Fully qualified image URL with specific tag.
+      - "--region"
+      - "${_REGION}" # Deployment region for the Cloud Run service.
+      - "--platform"
+      - "managed" # Specifies the fully managed Cloud Run environment.
+      - "--allow-unauthenticated" # !!! IMPORTANT: Allows public, unauthenticated access. Remove or restrict for private services.
+      - "--memory"
+      - "512Mi" # Configures the memory allocated to each instance. Adjust based on application needs.
+      - "--set-env-vars"
+      - "ENV=production,SERVICE_VERSION=$COMMIT_SHA" # Example environment variables passed to the Cloud Run service.
+    # The Cloud Build service account requires the following IAM roles:
+    # - 'Cloud Run Developer'
+    # - 'Service Account User' role on the Cloud Run runtime service account (e.g., [PROJECT_NUMBER]-compute@developer.gserviceaccount.com)
+
+# availableSecrets defines secrets that Cloud Build can fetch from Google Secret Manager.
+# These secrets are then made available as environment variables to the specified steps.
+availableSecrets:
+  secretManager:
+    # Defines the 'SONAR_TOKEN' secret.
+    # The versionName specifies the path to the secret in Secret Manager.
+    # $PROJECT_NUMBER is a built-in Cloud Build substitution.
+    - versionName: projects/$PROJECT_NUMBER/secrets/SONAR_TOKEN/versions/latest # !!! IMPORTANT: Verify this path for your Secret Manager setup.
+      env: "SONAR_TOKEN" # The environment variable name that will hold the secret's value.
+
+# Instructions for using this Cloud Build configuration:
+# 1.  **Repository Setup:**
+#     *   Ensure you have a 'Dockerfile' in the root of your repository that builds your Python application.
+#     *   Ensure you have a 'requirements.txt' file listing your Python dependencies.
+# 2.  **SonarQube Setup:**
+#     *   Make sure you have a running SonarQube server and update the `_SONARQUBE_HOST` substitution.
+#     *   Create an authentication token in SonarQube.
+# 3.  **Google Secret Manager:**
+#     *   Create a secret named 'SONAR_TOKEN' in Google Secret Manager and store your SonarQube token there.
+# 4.  **IAM Permissions:**
+#     *   Grant the Cloud Build service account (typically `[PROJECT_NUMBER]@cloudbuild.gserviceaccount.com`) the following IAM roles:
+#         *   `Secret Manager Secret Accessor` for the 'SONAR_TOKEN' secret.
+#         *   `Cloud Run Developer` role.
+#         *   `Service Account User` role on the default Compute Engine service account
+#             (e.g., `[PROJECT_NUMBER]-compute@developer.gserviceaccount.com`), which Cloud Run often uses for its instances.
+# 5.  **Triggering Builds:**
+#     *   Configure a Cloud Build trigger for your GitHub/GitLab/Bitbucket repository to automatically run this pipeline on pushes.
+#     *   Alternatively, manually trigger a build using `gcloud builds submit --config cloudbuild.yaml .`
